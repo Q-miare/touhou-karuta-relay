@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -11,10 +12,15 @@ const gzipAsync = promisify(gzip);
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_WS_FRAGMENTS = 4096;
 const MAX_ASSET_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_WS_DROP_LOW_PRIORITY_BYTES = 64 * 1024;
+const DEFAULT_WS_BACKPRESSURE_BYTES = 1024 * 1024;
+const WS_MESSAGE_TIMEOUT_MS = 15000;
 const CLIENT_IDLE_TIMEOUT_MS = 65 * 1000;
-const ASSET_WAIT_MAX_WAITERS = 64;
+const ASSET_WAIT_MAX_WAITERS = 128;
+const EMPTY_BUFFER = Buffer.alloc(0);
+const RENDER_REVISION = /^[\da-f]{40}$/i.test(process.env.RENDER_GIT_COMMIT ?? '') ? process.env.RENDER_GIT_COMMIT : undefined;
 const ALLOWED_ASSET_PATH =
   /^(?:audio(?:-opus)?\/[a-z0-9_-]+\.(?:webm|mp3|opus|ogg|m4a|wav)|portraits\/[a-z0-9_-]+\.(?:webp|png|jpg)|sfx\/[a-z0-9_-]+\.(?:mp3|webm|ogg|wav))$/i;
 const AUDIO_ASSET_PATH = /^audio(?:-opus)?\//i;
@@ -76,125 +82,187 @@ function encodeWsFrame(payloadBuf, opcode = 0x1) {
   return Buffer.concat([header, payloadBuf]);
 }
 
-function sendWsText(socket, text) {
-  if (!socket || socket.destroyed || !socket.writable) return;
+export function writeWsFrame(socket, frame, maxBackpressureBytes, isLowPriority = false) {
+  if (!socket || socket.destroyed || !socket.writable) return false;
+  if (isLowPriority && socket.writableLength > MAX_WS_DROP_LOW_PRIORITY_BYTES) return true;
+  if (socket.writableLength + frame.length > maxBackpressureBytes) {
+    socket.destroy();
+    return false;
+  }
   try {
-    socket.write(encodeWsFrame(Buffer.from(text, 'utf8'), 0x1));
+    socket.write(frame);
+    return true;
   } catch {
-    // ignore broken pipe
+    socket.destroy();
+    return false;
   }
 }
 
-function sendWsPong(socket, payload) {
-  if (!socket || socket.destroyed || !socket.writable) return;
-  try {
-    socket.write(encodeWsFrame(payload || Buffer.alloc(0), 0xA));
-  } catch {
-    // ignore
-  }
+function sendWsText(socket, text, maxBackpressureBytes) {
+  return writeWsFrame(socket, encodeWsFrame(Buffer.from(text, 'utf8')), maxBackpressureBytes);
 }
 
-function sendWsPing(socket) {
-  if (!socket || socket.destroyed || !socket.writable) return;
-  try {
-    socket.write(encodeWsFrame(Buffer.alloc(0), 0x9));
-  } catch {
-    // ignore
-  }
+function sendWsControl(socket, opcode, maxBackpressureBytes, payload = EMPTY_BUFFER) {
+  return writeWsFrame(socket, encodeWsFrame(payload, opcode), maxBackpressureBytes);
 }
 
-function sendWsClose(socket) {
-  if (!socket || socket.destroyed || !socket.writable) return;
-  try {
-    socket.write(encodeWsFrame(Buffer.alloc(0), 0x8));
-  } catch {
-    // ignore
-  }
-}
-
-function attachWsFrameParser(socket, handlers) {
-  let buffer = Buffer.alloc(0);
+export function attachWsFrameParser(socket, handlers, {
+  maxBackpressureBytes = DEFAULT_WS_BACKPRESSURE_BYTES,
+  messageTimeoutMs = WS_MESSAGE_TIMEOUT_MS,
+  head = EMPTY_BUFFER,
+} = {}) {
+  let buffer = EMPTY_BUFFER;
+  let buffered = 0;
   let fragChunks = [];
-  let fragOpcode = 0;
+  let fragOpcode = null;
+  let fragBytes = 0;
+  let fragCount = 0;
+  let timer = null;
 
-  socket.on('data', (chunk) => {
-    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+  function clearTimer() {
+    clearTimeout(timer);
+    timer = null;
+  }
 
-    while (buffer.length >= 2) {
-      const b0 = buffer[0];
-      const b1 = buffer[1];
+  function reset() {
+    clearTimer();
+    buffer = EMPTY_BUFFER;
+    buffered = 0;
+    fragChunks = [];
+    fragOpcode = null;
+    fragBytes = 0;
+    fragCount = 0;
+    socket.off('data', read);
+  }
+
+  function rejectFrame() {
+    reset();
+    socket.destroy();
+  }
+
+  function deliverText(payload) {
+    if (isUtf8(payload)) handlers.onText(payload.toString('utf8'));
+    else rejectFrame();
+  }
+
+  function read(chunk) {
+    if (buffered === 0) {
+      buffer = chunk;
+    } else {
+      const needed = buffered + chunk.length;
+      if (buffer.length < needed) {
+        // Grow geometrically when the same frame spans many TCP chunks.
+        const expanded = Buffer.allocUnsafe(Math.max(needed, Math.min(buffer.length * 2, MAX_WS_PAYLOAD_BYTES + 14)));
+        buffer.copy(expanded, 0, 0, buffered);
+        buffer = expanded;
+      }
+      chunk.copy(buffer, buffered);
+    }
+    buffered += chunk.length;
+    let cursor = 0;
+
+    while (buffered - cursor >= 2 && !socket.destroyed) {
+      const b0 = buffer[cursor];
+      const b1 = buffer[cursor + 1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
-      const masked = (b1 & 0x80) !== 0;
+      const control = opcode >= 0x8;
       let payloadLen = b1 & 0x7f;
-      let offset = 2;
+      let offset = cursor + 2;
+
+      if ((b0 & 0x70) !== 0 || (b1 & 0x80) === 0 ||
+        (control && (!fin || payloadLen > 125 || (opcode === 0x8 && payloadLen === 1))) ||
+        (control ? opcode > 0xA : opcode > 0x2 || (opcode === 0x0) !== (fragOpcode !== null))) {
+        rejectFrame();
+        return;
+      }
 
       if (payloadLen === 126) {
-        if (buffer.length < 4) return;
-        payloadLen = buffer.readUInt16BE(2);
-        offset = 4;
+        if (buffered < offset + 2) break;
+        payloadLen = buffer.readUInt16BE(offset);
+        if (payloadLen < 126) {
+          rejectFrame();
+          return;
+        }
+        offset += 2;
       } else if (payloadLen === 127) {
-        if (buffer.length < 10) return;
-        const bigLen = buffer.readBigUInt64BE(2);
-        if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
-          socket.destroy();
+        if (buffered < offset + 8) break;
+        const bigLen = buffer.readBigUInt64BE(offset);
+        if (bigLen < 65536n || bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
+          rejectFrame();
           return;
         }
         payloadLen = Number(bigLen);
-        offset = 10;
+        offset += 8;
       }
 
-      if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
-        socket.destroy();
+      if (opcode === 0x0 && (fragBytes + payloadLen > MAX_WS_PAYLOAD_BYTES || fragCount >= MAX_WS_FRAGMENTS)) {
+        rejectFrame();
         return;
       }
 
-      const maskLen = masked ? 4 : 0;
-      const frameEnd = offset + maskLen + payloadLen;
-      if (buffer.length < frameEnd) return;
+      const frameEnd = offset + 4 + payloadLen;
+      if (buffered < frameEnd) break;
 
-      const payload = Buffer.from(buffer.subarray(offset + maskLen, frameEnd));
-      if (masked) {
-        const maskKey = buffer.subarray(offset, offset + 4);
-        for (let i = 0; i < payload.length; i += 1) {
-          payload[i] ^= maskKey[i & 3];
-        }
+      const payload = Buffer.from(buffer.subarray(offset + 4, frameEnd));
+      for (let i = 0; i < payload.length; i += 1) {
+        payload[i] ^= buffer[offset + (i & 3)];
       }
-      buffer = buffer.subarray(frameEnd);
+      cursor = frameEnd;
 
       if (opcode === 0x8) {
-        sendWsClose(socket);
-        socket.end();
+        reset();
+        if (sendWsControl(socket, 0x8, maxBackpressureBytes)) socket.end();
+        else socket.destroy();
         return;
       }
       handlers.onActivity?.();
-      if (opcode === 0x9) {
-        sendWsPong(socket, payload);
-        continue;
-      }
-      if (opcode === 0xA) {
+      if (control) {
+        if (fragOpcode === null) clearTimer();
+        if (opcode === 0x9) sendWsControl(socket, 0xA, maxBackpressureBytes, payload);
         continue;
       }
 
-      if (opcode === 0x1 || opcode === 0x2) {
+      if (opcode === 0x0 || !fin) {
+        fragOpcode ??= opcode;
+        fragCount += 1;
+        fragBytes += payloadLen;
+        if (payloadLen) fragChunks.push(payload);
         if (fin) {
-          if (opcode === 0x1) handlers.onText(payload.toString('utf8'));
-        } else {
-          fragOpcode = opcode;
-          fragChunks = [payload];
-        }
-      } else if (opcode === 0x0) {
-        fragChunks.push(payload);
-        if (fin) {
-          const full = Buffer.concat(fragChunks);
-          const op = fragOpcode;
+          const full = Buffer.concat(fragChunks, fragBytes);
+          const messageOpcode = fragOpcode;
           fragChunks = [];
-          fragOpcode = 0;
-          if (op === 0x1) handlers.onText(full.toString('utf8'));
+          fragOpcode = null;
+          fragBytes = 0;
+          fragCount = 0;
+          clearTimer();
+          if (messageOpcode === 0x1) deliverText(full);
         }
+      } else {
+        clearTimer();
+        if (opcode === 0x1) deliverText(payload);
       }
     }
-  });
+
+    if (socket.destroyed) {
+      reset();
+      return;
+    }
+    buffered -= cursor;
+    if (!buffered) buffer = EMPTY_BUFFER;
+    else if (cursor && buffered < buffer.length / 2) buffer = Buffer.from(buffer.subarray(cursor, cursor + buffered));
+    else if (cursor) buffer.copy(buffer, 0, cursor, cursor + buffered);
+
+    if ((buffered || fragOpcode !== null) && timer === null) {
+      timer = setTimeout(rejectFrame, messageTimeoutMs);
+      timer.unref();
+    }
+  }
+
+  socket.once('close', reset);
+  socket.once('error', reset);
+  socket.on('data', read);
+  if (head.length) read(head);
 }
 
 function createBufferLruCache(maxBytes) {
@@ -307,7 +375,14 @@ export function createRelayServer({
   maxRooms = 32,
   maxClientsPerRoom = 48,
   maxRoomCacheBytes = 8 * 1024 * 1024,
-  maxBackpressureBytes = 1024 * 1024,
+  maxBackpressureBytes = DEFAULT_WS_BACKPRESSURE_BYTES,
+  wsMessageTimeoutMs = WS_MESSAGE_TIMEOUT_MS,
+  maxPendingAssetsPerRoom = 384,
+  maxPendingAssets = 1024,
+  maxActiveAssetsPerRoom = 12,
+  maxActiveAssets = 32,
+  maxAssetWaitersPerRoom = maxClientsPerRoom * ASSET_WAIT_MAX_WAITERS,
+  maxAssetWaiters = 16384,
   assetTimeoutMs = 15000,
   roomGraceMs = 60000,
 } = {}) {
@@ -316,17 +391,80 @@ export function createRelayServer({
   const staticGzipCache = createBufferLruCache(4 * 1024 * 1024);
 
   const rooms = new Map();
+  const roomsWithQueuedAssets = new Set();
+  let pendingAssetCount = 0;
+  let activeAssetCount = 0;
+  let assetWaiterCount = 0;
+  let assetDispatchScheduled = false;
   let guestSeq = 0;
   let keepaliveTimer = null;
 
-  function failPendingAsset(room, reqId, statusCode, message) {
+  function sendToHost(room, message) {
+    const socket = room.hostSocket;
+    if (!socket || socket.destroyed) return false;
+    if (sendWsText(socket, JSON.stringify(message), maxBackpressureBytes)) return true;
+    socket.destroy();
+    // A failed host write may have included a TAP or JOIN. Rejoin through the
+    // existing resume protocol so no guest continues on a stale connection.
+    for (const guest of room.guests.values()) guest.destroy();
+    return false;
+  }
+
+  function scheduleAssetDispatch() {
+    if (assetDispatchScheduled || roomsWithQueuedAssets.size === 0) return;
+    assetDispatchScheduled = true;
+    queueMicrotask(() => {
+      assetDispatchScheduled = false;
+      let skipped = 0;
+      while (activeAssetCount < maxActiveAssets && skipped < roomsWithQueuedAssets.size) {
+        const room = roomsWithQueuedAssets.values().next().value;
+        roomsWithQueuedAssets.delete(room);
+        if (!room.hostSocket || room.hostSocket.destroyed) continue;
+        if (room.activeAssets >= maxActiveAssetsPerRoom) {
+          roomsWithQueuedAssets.add(room);
+          skipped += 1;
+          continue;
+        }
+        skipped = 0;
+        const reqId = room.queuedAssets.values().next().value;
+        room.queuedAssets.delete(reqId);
+        if (room.queuedAssets.size) roomsWithQueuedAssets.add(room);
+        const pending = room.pendingAssets.get(reqId);
+        clearTimeout(pending.timer);
+        pending.active = true;
+        room.activeAssets += 1;
+        activeAssetCount += 1;
+        pending.timer = setTimeout(() => failPendingAsset(room, reqId, 504, 'Host timeout'), assetTimeoutMs);
+        pending.timer.unref();
+        sendToHost(room, { __relay: 'asset_req', reqId, path: pending.path });
+      }
+    });
+  }
+
+  function takePendingAsset(room, reqId) {
     const pending = room.pendingAssets.get(reqId);
     if (!pending) return;
     room.pendingAssets.delete(reqId);
-    if (room.inFlightByPath.get(pending.path) === reqId) {
-      room.inFlightByPath.delete(pending.path);
+    room.inFlightByPath.delete(pending.path);
+    room.queuedAssets.delete(reqId);
+    if (!room.queuedAssets.size) roomsWithQueuedAssets.delete(room);
+    pendingAssetCount -= 1;
+    if (pending.active) {
+      room.activeAssets -= 1;
+      activeAssetCount -= 1;
     }
     clearTimeout(pending.timer);
+    pending.upload?.destroy();
+    room.assetWaiters -= pending.waiters.size;
+    assetWaiterCount -= pending.waiters.size;
+    for (const waiter of pending.waiters) waiter.res.off('close', waiter.onClose);
+    scheduleAssetDispatch();
+    return pending;
+  }
+
+  function failPendingAsset(room, reqId, statusCode, message) {
+    const pending = takePendingAsset(room, reqId);
+    if (!pending) return;
     for (const waiter of pending.waiters) {
       if (!waiter.res.destroyed && !waiter.res.headersSent) {
         waiter.res.writeHead(statusCode, { ...CORS_HEADERS, 'Cache-Control': 'no-store' }).end(message || '');
@@ -337,6 +475,9 @@ export function createRelayServer({
   function destroyRoom(roomCode) {
     const room = rooms.get(roomCode);
     if (!room) return;
+    rooms.delete(roomCode);
+    const hostSocket = room.hostSocket;
+    room.hostSocket = null;
     if (room.graceTimer) {
       clearTimeout(room.graceTimer);
       room.graceTimer = null;
@@ -344,13 +485,13 @@ export function createRelayServer({
     for (const reqId of [...room.pendingAssets.keys()]) {
       failPendingAsset(room, reqId, 503, 'Host offline');
     }
-    if (room.hostSocket && !room.hostSocket.destroyed) {
-      sendWsClose(room.hostSocket);
-      room.hostSocket.destroy();
+    if (hostSocket && !hostSocket.destroyed) {
+      sendWsControl(hostSocket, 0x8, maxBackpressureBytes);
+      hostSocket.destroy();
     }
     for (const sock of room.guests.values()) {
       if (!sock.destroyed) {
-        sendWsClose(sock);
+        sendWsControl(sock, 0x8, maxBackpressureBytes);
         sock.destroy();
       }
     }
@@ -358,7 +499,6 @@ export function createRelayServer({
     room.authenticatedPeers.clear();
     room.clientLastSeen.clear();
     room.assetCache.clear();
-    rooms.delete(roomCode);
   }
 
   function dropGuest(room, peerId, reason) {
@@ -374,24 +514,13 @@ export function createRelayServer({
         // ignore
       }
     }
-    if (room.hostSocket && !room.hostSocket.destroyed) {
-      sendWsText(room.hostSocket, JSON.stringify({ __relay: 'client_disconnected', peerId, reason }));
-    }
+    sendToHost(room, { __relay: 'client_disconnected', peerId, reason });
   }
 
   function writeClientFrame(room, peerId, clientSock, frame, isLowPriority) {
-    if (!clientSock || clientSock.destroyed || !clientSock.writable) return;
-    if (clientSock.writableLength > maxBackpressureBytes) {
+    if (!clientSock) return;
+    if (!writeWsFrame(clientSock, frame, maxBackpressureBytes, isLowPriority)) {
       dropGuest(room, peerId, 'backpressure');
-      return;
-    }
-    if (isLowPriority && clientSock.writableLength > MAX_WS_DROP_LOW_PRIORITY_BYTES) {
-      return;
-    }
-    try {
-      clientSock.write(frame);
-    } catch {
-      // ignore broken pipe
     }
   }
 
@@ -490,7 +619,7 @@ export function createRelayServer({
 
     const isHead = req.method === 'HEAD';
     if ((req.method === 'GET' || isHead) && reqPath === '/healthz') {
-      writeJson(res, 200, { ok: true, service: 'touhou-karuta-relay', rooms: rooms.size }, isHead);
+      writeJson(res, 200, { ok: true, service: 'touhou-karuta-relay', rooms: rooms.size, revision: RENDER_REVISION }, isHead);
       return;
     }
 
@@ -535,24 +664,34 @@ export function createRelayServer({
         writeJson(res, 403, { ok: false, error: 'Forbidden' });
         return;
       }
+      const pending = room.pendingAssets.get(reqId);
+      if (!pending?.active) {
+        writeJson(res, 200, { ok: true, expired: true });
+        return;
+      }
+      if (pending.upload) {
+        writeJson(res, 409, { ok: false, error: 'Asset response already in progress' });
+        return;
+      }
+      pending.upload = req;
       let body;
       try {
         body = await readRequestBody(req, MAX_ASSET_BODY_BYTES);
       } catch (err) {
+        if (room.pendingAssets.get(reqId) === pending) {
+          pending.upload = null;
+          failPendingAsset(room, reqId, 502, 'Host asset response failed');
+        }
         writeJson(res, err.statusCode || 400, { ok: false, error: err.message });
         return;
       }
 
-      const pending = room.pendingAssets.get(reqId);
-      if (!pending) {
+      if (room.pendingAssets.get(reqId) !== pending) {
         writeJson(res, 200, { ok: true, expired: true });
         return;
       }
-      room.pendingAssets.delete(reqId);
-      if (room.inFlightByPath.get(pending.path) === reqId) {
-        room.inFlightByPath.delete(pending.path);
-      }
-      clearTimeout(pending.timer);
+      pending.upload = null;
+      takePendingAsset(room, reqId);
 
       const upstreamStatus = Number.parseInt(String(req.headers['x-asset-status'] || '200'), 10);
       const ext = path.extname(pending.path).toLowerCase();
@@ -568,7 +707,7 @@ export function createRelayServer({
           serveBufferedAsset(waiter.res, waiter.method, waiter.rangeHeader, body, contentType, cacheControl);
         }
       } else {
-        const errStatus = Number.isFinite(upstreamStatus) && upstreamStatus >= 400 ? upstreamStatus : 502;
+        const errStatus = upstreamStatus >= 400 && upstreamStatus <= 599 ? upstreamStatus : 502;
         for (const waiter of pending.waiters) {
           if (!waiter.res.destroyed && !waiter.res.headersSent) {
             waiter.res.writeHead(errStatus, { ...CORS_HEADERS, 'Cache-Control': 'no-store' }).end();
@@ -614,27 +753,40 @@ export function createRelayServer({
 
       let reqId = room.inFlightByPath.get(assetPath);
       let pending = reqId ? room.pendingAssets.get(reqId) : null;
+      if (assetWaiterCount >= maxAssetWaiters || room.assetWaiters >= maxAssetWaitersPerRoom ||
+        (pending ? pending.waiters.size >= ASSET_WAIT_MAX_WAITERS :
+          room.pendingAssets.size >= maxPendingAssetsPerRoom || pendingAssetCount >= maxPendingAssets)) {
+        res.writeHead(503, { ...CORS_HEADERS, 'Cache-Control': 'no-store', 'Retry-After': '1' }).end();
+        return;
+      }
       if (!pending) {
         reqId = crypto.randomBytes(12).toString('hex');
         pending = {
           path: assetPath,
-          waiters: [],
-          timer: setTimeout(() => failPendingAsset(room, reqId, 504, 'Host timeout'), assetTimeoutMs),
+          waiters: new Set(),
+          active: false,
+          upload: null,
+          timer: setTimeout(() => failPendingAsset(room, reqId, 504, 'Asset queue timeout'), 2 * assetTimeoutMs),
         };
+        pending.timer.unref();
         room.pendingAssets.set(reqId, pending);
         room.inFlightByPath.set(assetPath, reqId);
-        sendWsText(room.hostSocket, JSON.stringify({ __relay: 'asset_req', reqId, path: assetPath }));
+        pendingAssetCount += 1;
+        room.queuedAssets.add(reqId);
+        roomsWithQueuedAssets.add(room);
+        scheduleAssetDispatch();
       }
-      if (pending.waiters.length >= ASSET_WAIT_MAX_WAITERS) {
-        res.writeHead(503, CORS_HEADERS).end();
-        return;
+      const waiter = { res, method: req.method, rangeHeader: req.headers.range, onClose };
+      function onClose() {
+        if (!pending.waiters.delete(waiter)) return;
+        room.assetWaiters -= 1;
+        assetWaiterCount -= 1;
+        if (pending.waiters.size === 0) takePendingAsset(room, reqId);
       }
-      const waiter = { res, method: req.method, rangeHeader: req.headers.range };
-      pending.waiters.push(waiter);
-      res.on('close', () => {
-        const idx = pending.waiters.indexOf(waiter);
-        if (idx >= 0) pending.waiters.splice(idx, 1);
-      });
+      pending.waiters.add(waiter);
+      room.assetWaiters += 1;
+      assetWaiterCount += 1;
+      res.once('close', onClose);
       return;
     }
 
@@ -659,7 +811,7 @@ export function createRelayServer({
   server.requestTimeout = Math.max(20000, assetTimeoutMs + 5000);
   server.headersTimeout = 10000;
 
-  server.on('upgrade', (req, socket) => {
+  server.on('upgrade', (req, socket, head) => {
     const urlObj = new URL(req.url || '/', 'http://localhost');
     if (!/\/relay\/ws$/i.test(urlObj.pathname)) {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -739,6 +891,9 @@ export function createRelayServer({
           clientLastSeen: new Map(),
           pendingAssets: new Map(),
           inFlightByPath: new Map(),
+          queuedAssets: new Set(),
+          activeAssets: 0,
+          assetWaiters: 0,
           assetCache: createBufferLruCache(maxRoomCacheBytes),
           graceTimer: null,
         };
@@ -754,14 +909,26 @@ export function createRelayServer({
       }
 
       if (room.hostSocket && !room.hostSocket.destroyed) {
-        sendWsClose(room.hostSocket);
+        sendWsControl(room.hostSocket, 0x8, maxBackpressureBytes);
         room.hostSocket.destroy();
+      }
+      for (const reqId of room.pendingAssets.keys()) {
+        failPendingAsset(room, reqId, 502, 'Host connection replaced');
       }
       room.hostSocket = socket;
 
-      for (const peerId of room.guests.keys()) {
-        sendWsText(room.hostSocket, JSON.stringify({ __relay: 'client_connected', peerId }));
-      }
+      const onHostGone = () => {
+        if (room.hostSocket !== socket) return;
+        room.hostSocket = null;
+        for (const reqId of room.pendingAssets.keys()) {
+          failPendingAsset(room, reqId, 502, 'Host disconnected');
+        }
+        if (room.graceTimer) clearTimeout(room.graceTimer);
+        room.graceTimer = setTimeout(() => destroyRoom(roomCode), roomGraceMs);
+        room.graceTimer.unref();
+      };
+      socket.on('close', onHostGone);
+      socket.on('error', onHostGone);
 
       attachWsFrameParser(socket, {
         onText: (raw) => {
@@ -774,8 +941,8 @@ export function createRelayServer({
           }
           if (!envelope || typeof envelope !== 'object') return;
           if (envelope.__relay === 'auth_peer' && typeof envelope.peerId === 'string') {
-            room.authenticatedPeers.add(envelope.peerId);
-          } else if (envelope.__relay === 'broadcast') {
+            if (room.guests.has(envelope.peerId)) room.authenticatedPeers.add(envelope.peerId);
+          } else if (envelope.__relay === 'broadcast' && envelope.payload !== undefined) {
             const frame = encodeWsFrame(Buffer.from(JSON.stringify(envelope.payload), 'utf8'), 0x1);
             const isLowPriority = envelope.payload?.type === 'LATENCY';
             if (room.passwordRequired) {
@@ -787,7 +954,7 @@ export function createRelayServer({
                 writeClientFrame(room, peerId, clientSock, frame, isLowPriority);
               }
             }
-          } else if (envelope.__relay === 'to_client' && typeof envelope.peerId === 'string') {
+          } else if (envelope.__relay === 'to_client' && typeof envelope.peerId === 'string' && envelope.payload !== undefined) {
             const target = room.guests.get(envelope.peerId);
             if (target) {
               const frame = encodeWsFrame(Buffer.from(JSON.stringify(envelope.payload), 'utf8'), 0x1);
@@ -795,21 +962,10 @@ export function createRelayServer({
             }
           }
         },
-      });
-
-      const onHostGone = () => {
-        if (room.hostSocket !== socket) return;
-        room.hostSocket = null;
-        for (const reqId of [...room.pendingAssets.keys()]) {
-          failPendingAsset(room, reqId, 502, 'Host disconnected');
-        }
-        if (room.graceTimer) clearTimeout(room.graceTimer);
-        room.graceTimer = setTimeout(() => destroyRoom(roomCode), roomGraceMs);
-        if (room.graceTimer.unref) room.graceTimer.unref();
-      };
-
-      socket.on('close', onHostGone);
-      socket.on('error', onHostGone);
+      }, { maxBackpressureBytes, messageTimeoutMs: wsMessageTimeoutMs, head });
+      for (const peerId of room.guests.keys()) {
+        if (!sendToHost(room, { __relay: 'client_connected', peerId })) break;
+      }
       return;
     }
 
@@ -843,8 +999,19 @@ export function createRelayServer({
     room.clientLastSeen.set(peerId, Date.now());
     if (!room.passwordRequired) room.authenticatedPeers.add(peerId);
 
-    sendWsText(room.hostSocket, JSON.stringify({ __relay: 'client_connected', peerId }));
+    const cleanupGuest = () => {
+      room.authenticatedPeers.delete(peerId);
+      room.clientLastSeen.delete(peerId);
+      if (!room.guests.delete(peerId)) return;
+      sendToHost(room, { __relay: 'client_disconnected', peerId });
+    };
+    socket.on('close', cleanupGuest);
+    socket.on('error', cleanupGuest);
 
+    if (!sendToHost(room, { __relay: 'client_connected', peerId })) {
+      socket.destroy();
+      return;
+    }
     attachWsFrameParser(socket, {
       onActivity: () => {
         room.clientLastSeen.set(peerId, Date.now());
@@ -856,23 +1023,9 @@ export function createRelayServer({
         } catch {
           return;
         }
-        if (room.hostSocket && !room.hostSocket.destroyed) {
-          sendWsText(room.hostSocket, JSON.stringify({ __relay: 'client_msg', peerId, payload }));
-        }
+        sendToHost(room, { __relay: 'client_msg', peerId, payload });
       },
-    });
-
-    const cleanupGuest = () => {
-      room.authenticatedPeers.delete(peerId);
-      room.clientLastSeen.delete(peerId);
-      if (!room.guests.has(peerId)) return;
-      room.guests.delete(peerId);
-      if (room.hostSocket && !room.hostSocket.destroyed) {
-        sendWsText(room.hostSocket, JSON.stringify({ __relay: 'client_disconnected', peerId }));
-      }
-    };
-    socket.on('close', cleanupGuest);
-    socket.on('error', cleanupGuest);
+    }, { maxBackpressureBytes, messageTimeoutMs: wsMessageTimeoutMs, head });
   });
 
   return {
@@ -894,14 +1047,14 @@ export function createRelayServer({
       keepaliveTimer = setInterval(() => {
         const now = Date.now();
         for (const room of rooms.values()) {
-          if (room.hostSocket && !room.hostSocket.destroyed) sendWsPing(room.hostSocket);
+          if (room.hostSocket && !room.hostSocket.destroyed) sendWsControl(room.hostSocket, 0x9, maxBackpressureBytes);
           for (const [peerId, sock] of [...room.guests.entries()]) {
             const lastSeen = room.clientLastSeen.get(peerId) || 0;
             if (now - lastSeen > CLIENT_IDLE_TIMEOUT_MS) {
               dropGuest(room, peerId, 'idle_timeout');
               continue;
             }
-            sendWsPing(sock);
+            sendWsControl(sock, 0x9, maxBackpressureBytes);
           }
         }
       }, 20000);
@@ -922,6 +1075,9 @@ export function createRelayServer({
       return {
         rooms: rooms.size,
         guests: [...rooms.values()].reduce((sum, room) => sum + room.guests.size, 0),
+        pendingAssets: pendingAssetCount,
+        activeAssets: activeAssetCount,
+        assetWaiters: assetWaiterCount,
       };
     },
 
